@@ -49,7 +49,7 @@ cd t3-grokbot-loop
 ```bash
 git clone https://github.com/weugit/t3-grokbot-loop.git
 cd t3-grokbot-loop
-./scripts/install.sh
+bash ./scripts/install.sh
 ```
 
 T3 Code watches `~/.t3/workflows/` and hot-reloads `grokbot-loop.ts` automatically.
@@ -78,6 +78,12 @@ t3 workflow start grokbot-loop --key task-001 --input '{
   "enableReview": true,
   "maxRounds": 3
 }'
+```
+
+## Running Tests Locally (Node 22+)
+
+```bash
+node --experimental-strip-types tests/workflow.test.mjs
 ```
 
 ## Input Payload Reference

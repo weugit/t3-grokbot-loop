@@ -27,6 +27,19 @@ class StopSignal extends Error {
   }
 }
 
+function mkEffect(run) {
+  return {
+    _run: run,
+    *[Symbol.iterator]() {
+      return yield this;
+    },
+  };
+}
+
+async function runEff(eff) {
+  return eff && typeof eff._run === "function" ? await eff._run() : await eff;
+}
+
 const Option = {
   some: (value) => ({ _tag: "Some", value }),
   none: () => ({ _tag: "None" }),
@@ -49,31 +62,34 @@ const Schedule = { exponential: (d) => ({ _t: "exponential", d }) };
 const Duration = {};
 
 const Effect = {
-  fn: (genFn) => (...args) => async () => {
-    const it = genFn(...args);
-    let next = it.next();
-    while (!next.done) {
-      const val = typeof next.value === "function" ? await next.value() : await next.value;
-      next = it.next(val);
-    }
-    return next.value;
-  },
-  gen: (genFn) => async () => {
-    const it = genFn();
-    let next = it.next();
-    while (!next.done) {
-      const val = typeof next.value === "function" ? await next.value() : await next.value;
-      next = it.next(val);
-    }
-    return next.value;
-  },
-  tryPromise: ({ try: tryFn, catch: catchFn }) => async () => {
-    try {
-      return await tryFn();
-    } catch (e) {
-      throw catchFn(e);
-    }
-  },
+  fn: (genFn) => (...args) =>
+    mkEffect(async () => {
+      const it = genFn(...args);
+      let next = it.next();
+      while (!next.done) {
+        const val = await runEff(next.value);
+        next = it.next(val);
+      }
+      return next.value;
+    }),
+  gen: (genFn) =>
+    mkEffect(async () => {
+      const it = genFn();
+      let next = it.next();
+      while (!next.done) {
+        const val = await runEff(next.value);
+        next = it.next(val);
+      }
+      return next.value;
+    }),
+  tryPromise: ({ try: tryFn, catch: catchFn }) =>
+    mkEffect(async () => {
+      try {
+        return await tryFn();
+      } catch (e) {
+        throw catchFn(e);
+      }
+    }),
 };
 
 const kvStore = new Map();
@@ -83,13 +99,14 @@ let usedStepNames = new Set();
 
 const store = {
   entry: (key) => ({
-    get: async () => (kvStore.has(key) ? Option.some(kvStore.get(key)) : Option.none()),
-    set: (val) => async () => {
-      kvStore.set(key, val);
-    },
-    delete: async () => {
+    get: mkEffect(async () => (kvStore.has(key) ? Option.some(kvStore.get(key)) : Option.none())),
+    set: (val) =>
+      mkEffect(async () => {
+        kvStore.set(key, val);
+      }),
+    delete: mkEffect(async () => {
       kvStore.delete(key);
-    },
+    }),
   }),
 };
 
@@ -98,47 +115,53 @@ function assertUniqueName(name) {
   usedStepNames.add(name);
 }
 
-const step = (name, opts, eff) => async () => {
-  assertUniqueName(name);
-  const maxAttempts = (opts?.retry?.times ?? 0) + 1;
-  let lastErr;
-  for (let i = 0; i < maxAttempts; i++) {
-    try {
-      return await eff();
-    } catch (e) {
-      lastErr = e;
+const step = (name, opts, eff) =>
+  mkEffect(async () => {
+    assertUniqueName(name);
+    const maxAttempts = (opts?.retry?.times ?? 0) + 1;
+    let lastErr;
+    for (let i = 0; i < maxAttempts; i++) {
+      try {
+        return await runEff(eff);
+      } catch (e) {
+        lastErr = e;
+      }
     }
-  }
-  throw lastErr;
-};
-step.try = (name, opts, eff) => async () => {
-  try {
-    return { outcome: "done", value: await step(name, opts, eff)() };
-  } catch (e) {
-    return { outcome: "failed", reason: e.message };
-  }
-};
+    throw lastErr;
+  });
 
-const agent = (name, opts) => async () => {
-  assertUniqueName(name);
-  if (opts.thread !== undefined) {
-    for (const forbidden of ["project", "workspace", "model", "runtimeMode", "environment", "title"]) {
-      assert.equal(
-        opts[forbidden],
-        undefined,
-        `Forbidden option "${forbidden}" passed on thread continuation in ${name}`,
-      );
+step.try = (name, opts, eff) =>
+  mkEffect(async () => {
+    try {
+      return { outcome: "done", value: await runEff(step(name, opts, eff)) };
+    } catch (e) {
+      return { outcome: "failed", reason: e.message };
     }
-  }
-  return currentScenario.onAgent(name, opts);
-};
-agent.try = (name, opts) => async () => {
-  try {
-    return { outcome: "done", ...(await agent(name, opts)()) };
-  } catch (e) {
-    return { outcome: "failed", reason: e.message };
-  }
-};
+  });
+
+const agent = (name, opts) =>
+  mkEffect(async () => {
+    assertUniqueName(name);
+    if (opts.thread !== undefined) {
+      for (const forbidden of ["project", "workspace", "model", "runtimeMode", "environment", "title"]) {
+        assert.equal(
+          opts[forbidden],
+          undefined,
+          `Forbidden option "${forbidden}" passed on thread continuation in ${name}`,
+        );
+      }
+    }
+    return currentScenario.onAgent(name, opts);
+  });
+
+agent.try = (name, opts) =>
+  mkEffect(async () => {
+    try {
+      return { outcome: "done", ...(await runEff(agent(name, opts))) };
+    } catch (e) {
+      return { outcome: "failed", reason: e.message };
+    }
+  });
 
 globalThis.T3 = {
   workflow: (name, options, body) => {
@@ -147,15 +170,17 @@ globalThis.T3 = {
   },
   step,
   agent,
-  wait: (name, opts) => async () => {
-    assertUniqueName(name);
-    return currentScenario.onWait(name, opts);
-  },
-  title: () => async () => {},
-  tags: () => async () => {},
-  stop: (reason) => async () => {
-    throw new StopSignal(reason);
-  },
+  wait: (name, opts) =>
+    mkEffect(async () => {
+      assertUniqueName(name);
+      return currentScenario.onWait(name, opts);
+    }),
+  title: () => mkEffect(async () => {}),
+  tags: () => mkEffect(async () => {}),
+  stop: (reason) =>
+    mkEffect(async () => {
+      throw new StopSignal(reason);
+    }),
   store,
 };
 globalThis.Effect = Effect;
@@ -167,7 +192,7 @@ globalThis.Schedule = Schedule;
 const workflowUrl = pathToFileURL(path.resolve("workflows/grokbot-loop.ts")).href;
 await import(workflowUrl);
 assert.equal(registeredWorkflow?.name, "grokbot-loop");
-console.log("PASS: workflows/grokbot-loop.ts loaded cleanly via Node native type-stripping");
+console.log("PASS: workflows/grokbot-loop.ts loaded cleanly");
 
 async function runWorkflow(runId, payload, scenario) {
   usedStepNames = new Set();
@@ -176,7 +201,7 @@ async function runWorkflow(runId, payload, scenario) {
   let reason;
   let result;
   try {
-    result = await registeredWorkflow.body(payload, { id: runId })();
+    result = await runEff(registeredWorkflow.body(payload, { id: runId }));
   } catch (e) {
     if (e instanceof StopSignal) {
       outcome = "stopped";
@@ -185,7 +210,7 @@ async function runWorkflow(runId, payload, scenario) {
       throw e;
     }
   }
-  await registeredWorkflow.options.onEnd(payload, { id: runId, outcome, reason })();
+  await runEff(registeredWorkflow.options.onEnd(payload, { id: runId, outcome, reason }));
   return { outcome, reason, result };
 }
 
@@ -275,7 +300,10 @@ const s2 = await runWorkflow(
       }
       if (name === "implement/r2") {
         assert.ok(opts.brief.includes("Use SQLite"));
-        return { thread: "thr-impl-2", value: { status: "done", summary: "Implemented with SQLite", branch: "feat/sqlite" } };
+        return {
+          thread: "thr-impl-2",
+          value: { status: "done", summary: "Implemented with SQLite", branch: "feat/sqlite" },
+        };
       }
       throw new Error(`Unexpected agent call: ${name}`);
     },

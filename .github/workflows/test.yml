@@ -1,0 +1,21 @@
+name: Workflow Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Test install.sh
+        run: |
+          T3CODE_WORKFLOWS=/tmp/t3-wf-test bash ./scripts/install.sh
+          test -f /tmp/t3-wf-test/grokbot-loop.ts
+      - name: Run workflow E2E tests (Node 22 native type-stripping)
+        run: node --experimental-strip-types tests/workflow.test.mjs

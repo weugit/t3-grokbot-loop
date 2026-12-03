@@ -44,6 +44,7 @@ const ImplementResultSchema = Schema.Struct({
   status: Schema.Literals(["done", "needs_input", "failed"]),
   summary: Schema.String,
   branch: Schema.optional(Schema.String),
+  worktreePath: Schema.optional(Schema.String),
   prUrl: Schema.optional(Schema.String),
   question: Schema.optional(Schema.String),
   options: Schema.optional(Schema.Array(Schema.String)),
@@ -70,6 +71,7 @@ const RunSnapshotSchema = Schema.Struct({
   round: Schema.Number,
   summary: Schema.String,
   branch: Schema.optional(Schema.String),
+  worktreePath: Schema.optional(Schema.String),
   prUrl: Schema.optional(Schema.String),
   implThreadId: Schema.optional(Schema.String),
   reviewThreadId: Schema.optional(Schema.String),
@@ -80,12 +82,51 @@ const LoopReturnSchema = Schema.Struct({
   rounds: Schema.Number,
   summary: Schema.String,
   branch: Schema.optional(Schema.String),
+  worktreePath: Schema.optional(Schema.String),
   prUrl: Schema.optional(Schema.String),
   implThreadId: Schema.optional(Schema.String),
 });
 
 function sanitizeBotName(raw: string): string {
   return raw.toLowerCase().replace(/[^a-z0-9_-]/g, "");
+}
+
+function isAbsoluteWorkspacePath(value: string): boolean {
+  return value.startsWith("/") || /^[A-Za-z]:[\\/]/.test(value);
+}
+
+function extractWorktreePath(impl: { worktreePath?: string }, thread: unknown): string | undefined {
+  if (typeof impl.worktreePath === "string" && impl.worktreePath.trim().length > 0) {
+    return impl.worktreePath.trim();
+  }
+  if (thread && typeof thread === "object" && "worktreePath" in thread) {
+    const value = (thread as { worktreePath?: unknown }).worktreePath;
+    if (typeof value === "string" && value.trim().length > 0) return value.trim();
+  }
+  return undefined;
+}
+
+// T3's agent workspaceStrategy (passed as agent() `workspace`) accepts:
+//   { type: "root", branch? }
+//   { type: "existing_worktree", worktreePath, branch? }
+//   { type: "worktree", baseRef, branch?, startFromOrigin?, repositories? }
+// Review must attach to the implementer's existing worktree so git diff sees
+// committed and uncommitted changes. Do not launch review as type "root"
+// (project main checkout) or as a new type "worktree" (a second checkout).
+function reviewWorkspace(args: {
+  workspaceMode: "worktree" | "root";
+  worktreePath: string | undefined;
+  branch: string | undefined;
+}): Record<string, unknown> {
+  const worktreePath = args.worktreePath?.trim();
+  if (args.workspaceMode === "worktree" && worktreePath && isAbsoluteWorkspacePath(worktreePath)) {
+    return {
+      type: "existing_worktree",
+      worktreePath,
+      ...(args.branch ? { branch: args.branch } : {}),
+    };
+  }
+  return { type: "root" };
 }
 
 function webhookEntry(botName: string) {
@@ -183,6 +224,7 @@ workflow(
     let implThread: unknown = undefined;
     let implThreadId: string | undefined = undefined;
     let lastBranch: string | undefined = undefined;
+    let lastWorktreePath: string | undefined = undefined;
     let lastPrUrl: string | undefined = undefined;
     let lastSummary = "";
     let nextInstruction = [
@@ -192,6 +234,11 @@ workflow(
       "- Inspect the repository first, implement the requested change, and run relevant build/test/lint checks.",
       "- Do NOT delete the worktree or force-push.",
       "- Return structured output with status='done' only when changes are verified; use status='needs_input' with a clear question and options if a decision is required; use status='failed' if blocked.",
+      ...(workspaceMode === "worktree"
+        ? [
+            "- Always include worktreePath set to the absolute path of the workspace you edited (your current working directory) and branch set to the current git branch. The independent reviewer is launched into this exact worktree, including uncommitted changes.",
+          ]
+        : []),
     ].join("\n");
 
     for (let round = 1; round <= maxRounds; round++) {
@@ -254,6 +301,8 @@ workflow(
       const impl = implRun.value;
       lastSummary = impl.summary;
       if (impl.branch) lastBranch = impl.branch;
+      const reportedWorktreePath = extractWorktreePath(impl, implRun.thread);
+      if (reportedWorktreePath) lastWorktreePath = reportedWorktreePath;
       if (impl.prUrl) lastPrUrl = impl.prUrl;
 
       yield* step(
@@ -264,6 +313,7 @@ workflow(
           round,
           summary: lastSummary,
           branch: lastBranch,
+          worktreePath: lastWorktreePath,
           prUrl: lastPrUrl,
           implThreadId,
         }),
@@ -325,10 +375,18 @@ workflow(
           rounds: round,
           summary: lastSummary,
           branch: lastBranch,
+          worktreePath: lastWorktreePath,
           prUrl: lastPrUrl,
           implThreadId,
         };
       }
+
+      const reviewWorkspaceConfig = reviewWorkspace({
+        workspaceMode,
+        worktreePath: lastWorktreePath,
+        branch: lastBranch,
+      });
+      const reviewInImplementerWorktree = reviewWorkspaceConfig.type === "existing_worktree";
 
       const reviewBrief = [
         "You are an independent code reviewer inspecting the latest changes for this task.",
@@ -337,10 +395,13 @@ workflow(
         "",
         `Implementer summary (round ${round}):\n${impl.summary}`,
         lastBranch ? `Branch: ${lastBranch}` : "",
+        lastWorktreePath ? `Worktree path: ${lastWorktreePath}` : "",
         lastPrUrl ? `PR: ${lastPrUrl}` : "",
         "",
         "Review instructions:",
-        "- Inspect the git diff and run build/tests if needed (do not make unrelated edits).",
+        reviewInImplementerWorktree
+          ? "- You are already launched inside the implementer's existing worktree (including uncommitted changes). Stay in this directory. Inspect git status and git diff, and run build/tests here. Do not run git worktree list or hunt for another checkout."
+          : "- Inspect the git diff and run build/tests if needed (do not make unrelated edits).",
         "- Set approved=true only if the implementation satisfies the task cleanly with passing verification.",
         "- If approved=false, provide concrete, actionable feedback so the implementer can fix every issue in the next round.",
       ]
@@ -354,7 +415,7 @@ workflow(
         runtimeMode,
         timeout: agentTimeout,
         title: `${displayTitle} (review r${round})`,
-        workspace: { type: "root" },
+        workspace: reviewWorkspaceConfig,
         ...(payload.reviewModel ? { model: payload.reviewModel } : {}),
         ...(payload.environment ? { environment: payload.environment } : {}),
       });
@@ -379,6 +440,7 @@ workflow(
           round,
           summary: review.approved ? `${lastSummary}\n\nReview: ${review.summary}` : review.summary,
           branch: lastBranch,
+          worktreePath: lastWorktreePath,
           prUrl: lastPrUrl,
           implThreadId,
           reviewThreadId,
@@ -391,6 +453,7 @@ workflow(
           rounds: round,
           summary: `${lastSummary}\n\nReview approved: ${review.summary}`,
           branch: lastBranch,
+          worktreePath: lastWorktreePath,
           prUrl: lastPrUrl,
           implThreadId,
         };

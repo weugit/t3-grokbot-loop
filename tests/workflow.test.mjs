@@ -236,9 +236,25 @@ const s1 = await runWorkflow(
     onAgent: (name, opts) => {
       if (name === "implement/r1") {
         assert.equal(opts.workspace.type, "worktree");
-        return { thread: "thr-impl-1", value: { status: "done", summary: "Initial impl", branch: "feat/x" } };
+        assert.ok(opts.brief.includes("Always include worktreePath"));
+        return {
+          thread: "thr-impl-1",
+          value: {
+            status: "done",
+            summary: "Initial impl",
+            branch: "feat/x",
+            worktreePath: "C:\\Users\\wz\\.t3\\worktrees\\demo\\t3-abc",
+          },
+        };
       }
       if (name === "review/r1") {
+        assert.deepEqual(opts.workspace, {
+          type: "existing_worktree",
+          worktreePath: "C:\\Users\\wz\\.t3\\worktrees\\demo\\t3-abc",
+          branch: "feat/x",
+        });
+        assert.ok(opts.brief.includes("Worktree path: C:\\Users\\wz\\.t3\\worktrees\\demo\\t3-abc"));
+        assert.ok(opts.brief.includes("Do not run git worktree list"));
         return {
           thread: "thr-rev-1",
           value: { approved: false, summary: "Missing edge test", feedback: "Add null check test" },
@@ -258,6 +274,11 @@ const s1 = await runWorkflow(
         };
       }
       if (name === "review/r2") {
+        assert.deepEqual(opts.workspace, {
+          type: "existing_worktree",
+          worktreePath: "C:\\Users\\wz\\.t3\\worktrees\\demo\\t3-abc",
+          branch: "feat/x",
+        });
         return { thread: "thr-rev-2", value: { approved: true, summary: "LGTM, tests pass" } };
       }
       throw new Error(`Unexpected agent call: ${name}`);
@@ -340,5 +361,113 @@ assert.ok(s3.reason.includes("Reached maxRounds (2)"));
 assert.equal(receivedWebhooks.length, 1);
 assert.equal(receivedWebhooks[0].payload.outcome, "stopped");
 console.log("PASS: Scenario 3 (maxRounds=2 guardrail stops cleanly and notifies via onEnd)");
+
+// Scenario 4: worktree review attaches to the implementer's existing worktree
+receivedWebhooks.length = 0;
+const worktreePath = "C:\\Users\\wz\\.t3\\worktrees\\sandbox\\t3-impl-wt";
+const s4 = await runWorkflow(
+  "run-004",
+  {
+    project: "D:\\tmp\\t3-loop-sandbox",
+    task: "Add multiply()",
+    botName: "mainbot",
+    workspaceMode: "worktree",
+    enableReview: true,
+    maxRounds: 1,
+  },
+  {
+    onAgent: (name, opts) => {
+      if (name === "implement/r1") {
+        assert.equal(opts.workspace.type, "worktree");
+        return {
+          thread: { id: "thr-impl-4", worktreePath },
+          value: { status: "done", summary: "Added multiply()", branch: "t3/add-multiply-tests" },
+        };
+      }
+      if (name === "review/r1") {
+        assert.deepEqual(opts.workspace, {
+          type: "existing_worktree",
+          worktreePath,
+          branch: "t3/add-multiply-tests",
+        });
+        assert.ok(opts.brief.includes(`Worktree path: ${worktreePath}`));
+        assert.ok(opts.brief.includes("already launched inside the implementer's existing worktree"));
+        assert.ok(!opts.brief.includes("Inspect the git diff and run build/tests if needed"));
+        return { thread: "thr-rev-4", value: { approved: true, summary: "Diff and tests visible in worktree" } };
+      }
+      throw new Error(`Unexpected agent call: ${name}`);
+    },
+  },
+);
+assert.equal(s4.outcome, "completed");
+assert.equal(s4.result.rounds, 1);
+console.log("PASS: Scenario 4 (review launches in implementer existing_worktree via thread.worktreePath)");
+
+// Scenario 5: root mode review stays on root even if a path is reported
+receivedWebhooks.length = 0;
+const s5 = await runWorkflow(
+  "run-005",
+  {
+    project: "D:\\tmp\\t3-loop-sandbox",
+    task: "Add helper",
+    botName: "mainbot",
+    workspaceMode: "root",
+    enableReview: true,
+    maxRounds: 1,
+  },
+  {
+    onAgent: (name, opts) => {
+      if (name === "implement/r1") {
+        assert.deepEqual(opts.workspace, { type: "root" });
+        assert.equal(opts.brief.includes("Always include worktreePath"), false);
+        return {
+          thread: "thr-impl-5",
+          value: {
+            status: "done",
+            summary: "Added helper",
+            branch: "main",
+            worktreePath: "D:\\tmp\\t3-loop-sandbox",
+          },
+        };
+      }
+      if (name === "review/r1") {
+        assert.deepEqual(opts.workspace, { type: "root" });
+        return { thread: "thr-rev-5", value: { approved: true, summary: "OK on root" } };
+      }
+      throw new Error(`Unexpected agent call: ${name}`);
+    },
+  },
+);
+assert.equal(s5.outcome, "completed");
+console.log("PASS: Scenario 5 (root mode review stays on workspace type root)");
+
+// Scenario 6: worktree mode without a reported path falls back to root (no second worktree, no branch checkout on root)
+receivedWebhooks.length = 0;
+const s6 = await runWorkflow(
+  "run-006",
+  {
+    project: "D:\\tmp\\t3-loop-sandbox",
+    task: "Add helper",
+    botName: "mainbot",
+    workspaceMode: "worktree",
+    enableReview: true,
+    maxRounds: 1,
+  },
+  {
+    onAgent: (name, opts) => {
+      if (name === "implement/r1") {
+        return { thread: "thr-impl-6", value: { status: "done", summary: "Attempt", branch: "t3/missing-path" } };
+      }
+      if (name === "review/r1") {
+        assert.deepEqual(opts.workspace, { type: "root" });
+        assert.equal(opts.brief.includes("Do not run git worktree list"), false);
+        return { thread: "thr-rev-6", value: { approved: true, summary: "Fallback" } };
+      }
+      throw new Error(`Unexpected agent call: ${name}`);
+    },
+  },
+);
+assert.equal(s6.outcome, "completed");
+console.log("PASS: Scenario 6 (worktree mode without worktreePath does not invent existing_worktree)");
 
 console.log("ALL TESTS PASSED!");
